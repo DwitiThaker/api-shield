@@ -441,7 +441,7 @@ api-shield/
 │   │
 │   ├── models/
 │   │
-│   └── tests/
+├── tests/
 │
 ├── docker-compose.yml
 ├── Dockerfile
@@ -462,7 +462,7 @@ api-shield/
 ### Step 1: Clone the repository
 
 ```bash
-git clone <your-repository-url>
+git clone <https://github.com/DwitiThaker/api-shield>
 cd api-shield
 ```
 
