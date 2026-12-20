@@ -267,32 +267,24 @@ The Lua script makes the increment and initial expiration assignment one atomic 
 
 ## 5. Configurable Rate-Limit Policies
 
-API Shield supports different rate limits for different subscription plans and endpoints.
+API Shield uses configurable policies to apply different request limits to different subscription plans and endpoints.
 
-Current policies:
+### Current Policies
 
-| Policy    | Requests |     Window |
-| --------- | -------: | ---------: |
-| Anonymous |       20 | 60 seconds |
-| Free      |       60 | 60 seconds |
-| Premium   |      300 | 60 seconds |
-| Export    |        5 | 60 seconds |
+| Policy    | Requests |     Window | Redis Failure Behaviour |
+| --------- | -------: | ---------: | ----------------------- |
+| Anonymous |       20 | 60 seconds | Fail open               |
+| Free      |       60 | 60 seconds | Fail open               |
+| Premium   |      300 | 60 seconds | Fail closed             |
+| Export    |        5 | 60 seconds | Fail closed             |
 
 ### Policy Resolution
 
-The policy resolver determines which policy applies to an incoming request.
+The policy resolver selects the applicable policy based on the request endpoint and user plan.
+
+Endpoint-specific policies take priority over subscription-plan policies.
 
 For example:
-
-```text
-Request: GET /api/products
-User Plan: Free
-
-Selected Policy: Free
-Limit: 60 requests / 60 seconds
-```
-
-For an export endpoint:
 
 ```text
 Request: GET /api/exports
@@ -302,119 +294,128 @@ Selected Policy: Export
 Limit: 5 requests / 60 seconds
 ```
 
-The export policy takes precedence over the subscription plan policy.
+### Request Identity
 
-### Current Implementation Scope
+The rate-limiting context carries:
 
-The project currently simulates the user ID and subscription plan.
-
-The active Redis rate-limiting identifier is the client's IP address.
-
-The request context is designed to carry additional information:
-
-- IP address
+- Client IP address
 - User ID
 - API key
 - Endpoint
 - Subscription plan
 
-Actual authentication, user-based Redis counters, and API-key-based enforcement are not implemented.
+The service supports selecting a user-based identifier when an authenticated user ID is available, otherwise falling back to the client's IP address.
 
----
+**Current limitation:** Authentication middleware is not yet implemented. User ID and subscription-plan values must be populated by an upstream authentication component before authenticated identity-based enforcement can be used.
+
+API-key-based enforcement is also not implemented.
 
 ## 6. FastAPI Integration
 
-Rate limiting is integrated into FastAPI using dependencies.
+API Shield integrates rate limiting into FastAPI using a reusable dependency.
 
-The request passes through the following components:
+### Request Lifecycle
 
-```text
-Incoming HTTP Request
-        |
-        v
-FastAPI Rate-Limit Dependency
-        |
-        v
-RateLimitContext
-        |
-        v
-RateLimitService
-        |
-        v
-Policy Resolver
-        |
-        v
-Redis Fixed Window Limiter
-        |
-        v
-Allow / Reject
+When a request reaches a protected endpoint:
+
+1. FastAPI executes the `rate_limit` dependency.
+2. The dependency extracts request context, including the client IP, user ID, endpoint, and subscription plan.
+3. `RateLimitService` resolves the applicable rate-limit policy.
+4. The service selects the corresponding Redis-backed rate limiter.
+5. Redis executes an atomic Lua script to update the request counter and retrieve the remaining window TTL.
+6. The service determines whether the request is allowed.
+
+If the request exceeds its configured limit, the dependency raises an HTTP `429 Too Many Requests` response.
+
+### Response Headers
+
+Successful requests include rate-limit metadata:
+
+| Header                  | Description                                    |
+| ----------------------- | ---------------------------------------------- |
+| `X-RateLimit-Limit`     | Maximum requests allowed in the current window |
+| `X-RateLimit-Remaining` | Requests remaining in the current window       |
+
+Rejected requests additionally include:
+
+| Header        | Description                     |
+| ------------- | ------------------------------- |
+| `Retry-After` | Seconds to wait before retrying |
+
+When Redis is unavailable and the policy uses fail-open behaviour, the remaining request count is unknown. In this case, `X-RateLimit-Remaining` is omitted rather than reporting an inaccurate value.
+
+### Redis Failure Handling
+
+API Shield supports two failure strategies:
+
+- **Fail open:** Requests are allowed when Redis is unavailable.
+- **Fail closed:** Requests are rejected when Redis is unavailable.
+
+The behaviour is configured per rate-limit policy.
+
+### Protected Endpoints
+
+Rate limiting is applied through FastAPI's dependency mechanism:
+
+```python
+@app.get("/api/products", dependencies=[Depends(rate_limit)])
+async def get_products():
+    return {"message": "Products retrieved successfully"}
 ```
 
-### Separation of Responsibilities
-
-| Component               | Responsibility                                                |
-| ----------------------- | ------------------------------------------------------------- |
-| `context.py`            | Holds information about the incoming request                  |
-| `dependencies.py`       | Extracts request information and handles HTTP-level rejection |
-| `service.py`            | Coordinates rate-limit enforcement                            |
-| `policy_resolver.py`    | Selects the applicable policy                                 |
-| `policies.py`           | Defines rate-limit configurations                             |
-| `redis_fixed_window.py` | Implements Redis-backed Fixed Window                          |
-| `redis_client.py`       | Configures the Redis connection                               |
-
-### HTTP 429 Response
-
-When a client exceeds the configured limit, API Shield returns:
-
-```http
-HTTP/1.1 429 Too Many Requests
-Retry-After: 35
-```
-
-The `Retry-After` header communicates the remaining time before the current rate-limit window expires.
-
----
+This keeps rate-limiting logic separate from individual endpoint implementations.
 
 ## 7. Concurrency and Testing
 
-Concurrency is an important consideration in distributed rate limiting.
+API Shield includes tests covering rate-limit behaviour, Redis coordination, failure handling, and FastAPI integration.
 
-If multiple requests arrive simultaneously, the rate limiter must ensure that they do not incorrectly exceed the configured limit.
+### Shared Redis State
 
-API Shield uses asynchronous request handling and Redis atomic operations.
+The Redis integration test creates two independent rate-limiter instances that share the same Redis backend.
 
-### Two-Instance Shared Counter Test
+Both instances process concurrent requests from the same client identity.
 
-One of the Redis tests simulates two independent limiter instances sharing the same Redis counter.
+With a configured limit of 10 requests, the test verifies that:
 
-Test configuration:
+- Exactly 10 requests are allowed.
+- Subsequent requests are rejected.
+- Both instances observe the same rate-limit counter.
 
-```text
-Rate Limit: 10 requests
-Window: 60 seconds
+This demonstrates atomic counter updates and shared rate-limit state across independent limiter instances.
 
-Server A: 6 concurrent requests
-Server B: 6 concurrent requests
+### Failure-Policy Tests
 
-Total: 12 requests
-```
+Tests simulate Redis connection failures and verify both configured behaviours:
 
-Expected result:
+- Fail-open policies allow requests when Redis is unavailable.
+- Fail-closed policies reject requests when Redis is unavailable.
 
-```text
-Total Allowed:   10
-Total Rejected:   2
-```
+### Identity Tests
 
-This verifies that separate limiter instances use shared Redis state rather than maintaining independent counters.
+Tests verify that the service constructs different client identifiers depending on the available request identity:
 
-### Running Tests
+- Authenticated user: `user:{user_id}`
+- Anonymous client: `ip:{ip_address}`
+
+### HTTP Response Tests
+
+Tests verify that FastAPI responses expose the expected rate-limit headers, including:
+
+- `X-RateLimit-Limit`
+- `X-RateLimit-Remaining`
+- `Retry-After`
+
+They also verify that the remaining-request header is omitted when its value is unknown.
+
+### Test Execution
+
+Run the test suite with:
 
 ```bash
-python -m pytest -v
+pytest
 ```
 
----
+The test suite currently contains 23 passing tests.
 
 ## 8. Project Structure
 
@@ -424,133 +425,130 @@ api-shield/
 ├── app/
 │   ├── main.py
 │   │
-│   ├── api/
-│   │   └── routes/
-│   │
-│   ├── core/
-│   │
-│   ├── rate_limiter/
-│   │   ├── algorithms/
-│   │   ├── context.py
-│   │   ├── dependencies.py
-│   │   ├── policies.py
-│   │   ├── policy_resolver.py
-│   │   ├── redis_client.py
-│   │   ├── redis_fixed_window.py
-│   │   └── service.py
-│   │
-│   ├── models/
-│   │
-│   └── tests/
+│   └── rate_limiter/
+│       ├── context.py
+│       ├── dependencies.py
+│       ├── fixed_window.py
+│       ├── policies.py
+│       ├── policy_resolver.py
+│       ├── redis_client.py
+│       ├── redis_fixed_window.py
+│       ├── service.py
+│       ├── sliding_window_counter.py
+│       └── sliding_window_log.py
 │
-├── docker-compose.yml
-├── Dockerfile
-├── requirements.txt
-└── README.md
+└── tests/
+    ├── test_fixed_window.py
+    ├── test_policy_resolver.py
+    ├── test_rate_limit_headers.py
+    ├── test_rate_limit_identity.py
+    ├── test_redis_failure_policy.py
+    ├── test_redis_fixed_window.py
+    ├── test_sliding_window_counter.py
+    └── test_sliding_window_log.py
 ```
 
----
+### Key Module Responsibilities
+
+| Module                      | Responsibility                                      |
+| --------------------------- | --------------------------------------------------- |
+| `context.py`                | Defines request context                             |
+| `dependencies.py`           | Integrates rate limiting with FastAPI               |
+| `policies.py`               | Defines configurable rate-limit policies            |
+| `policy_resolver.py`        | Selects the applicable policy                       |
+| `service.py`                | Coordinates policy resolution and limiter selection |
+| `redis_fixed_window.py`     | Implements Redis-backed fixed-window limiting       |
+| `redis_client.py`           | Configures the Redis client                         |
+| `fixed_window.py`           | In-memory fixed-window algorithm                    |
+| `sliding_window_log.py`     | In-memory sliding-window log algorithm              |
+| `sliding_window_counter.py` | In-memory sliding-window counter algorithm          |
+
+The `tests/` directory contains unit tests, Redis integration tests, failure-policy tests, identity tests, and FastAPI response-header tests.
 
 ## 9. Getting Started
 
 ### Prerequisites
 
-- Python
-- Docker Desktop
+- Python 3.11+
+- Redis server
 - Git
 
-### Step 1: Clone the repository
+### 1. Clone the Repository
 
 ```bash
-git clone <your-repository-url>
+git clone https://github.com/DwitiThaker/api-shield.git
 cd api-shield
 ```
 
-### Step 2: Create a virtual environment
+### 2. Create a Virtual Environment
+
+**Windows:**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+```
+
+**macOS / Linux:**
 
 ```bash
 python -m venv .venv
+source .venv/bin/activate
 ```
 
-Activate it in Windows PowerShell:
-
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
-### Step 3: Install dependencies
+### 3. Install Dependencies
 
 ```bash
-python -m pip install -r requirements.txt
+pip install -r requirements.txt
 ```
 
-### Step 4: Start Redis
+### 4. Start Redis
 
-```bash
-docker compose up -d
-```
+Make sure a Redis server is running and accessible at the host and port configured in `app/rate_limiter/redis_client.py`.
 
-Verify that Redis is running:
-
-```bash
-docker compose ps
-```
-
-Test the Redis connection:
-
-```bash
-docker exec -it <redis-container-name> redis-cli ping
-```
-
-Expected response:
+Default configuration:
 
 ```text
-PONG
+Host: localhost
+Port: 6379
 ```
 
-### Step 5: Start the FastAPI application
+### 5. Run the Application
 
 ```bash
 uvicorn app.main:app --reload
 ```
 
-API:
+The API will be available at:
 
 ```text
 http://127.0.0.1:8000
 ```
 
-Swagger documentation:
+FastAPI interactive documentation:
 
 ```text
 http://127.0.0.1:8000/docs
 ```
 
-### Step 6: Run tests
+### 6. Run Tests
 
 ```bash
-python -m pytest -v
+pytest
 ```
-
----
 
 ## 10. Key Engineering Concepts Explored
 
-Through this project, the following backend engineering concepts were explored:
+Building API Shield involved exploring several backend engineering concepts:
 
-- Rate-limiting algorithms and their trade-offs.
-- In-memory versus distributed state.
-- Redis counters and expiration.
-- Atomic operations using Lua scripts.
-- Concurrent asynchronous requests.
-- Shared state across application instances.
-- Policy-based request enforcement.
-- FastAPI dependency injection.
-- HTTP 429 responses and retry behaviour.
-- Automated testing of concurrency and rate limits.
+- **Rate-Limiting Algorithms:** Understanding the trade-offs between Fixed Window, Sliding Window Log, and Sliding Window Counter algorithms.
+- **Atomic Redis Operations:** Using Redis Lua scripting to perform counter updates and expiry management atomically.
+- **Shared State:** Coordinating rate limits across independent application instances through a shared Redis backend.
+- **Policy-Based Design:** Separating rate-limit configuration from enforcement logic and resolving policies based on endpoint and subscription plan.
+- **Failure Handling:** Exploring fail-open and fail-closed strategies when Redis becomes unavailable.
+- **Request Identity:** Designing rate-limit keys around authenticated user IDs, with IP-based fallback for anonymous clients.
+- **Asynchronous Backend Operations:** Working with asynchronous Redis operations and connection and socket timeouts.
+- **Testing Distributed Behaviour:** Testing concurrent requests, shared counters, failure scenarios, identity resolution, and HTTP response headers.
+- **FastAPI Dependency Injection:** Integrating reusable rate-limiting logic into protected endpoints without coupling it to endpoint implementations.
 
----
-
-**API Shield**
-
-_A practical backend engineering project exploring rate limiting, distributed state management, Redis, and API protection._
+The project helped me understand how algorithm selection, shared state, failure policies, and request identity affect the design of backend infrastructure.

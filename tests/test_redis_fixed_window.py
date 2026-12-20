@@ -31,11 +31,11 @@ def test_two_instances_share_rate_limit():
                 asyncio.gather(*requests_b),
             )
 
-            allowed_a = sum(1 for allowed, _ in results_a if allowed)
-            rejected_a = sum(1 for allowed, _ in results_a if not allowed)
+            allowed_a = sum(1 for allowed, _, _, _ in results_a if allowed)
+            rejected_a = sum(1 for allowed, _, _, _ in results_a if not allowed)
 
-            allowed_b = sum(1 for allowed, _ in results_b if allowed)
-            rejected_b = sum(1 for allowed, _ in results_b if not allowed)
+            allowed_b = sum(1 for allowed, _, _, _ in results_b if allowed)
+            rejected_b = sum(1 for allowed, _, _, _ in results_b if not allowed)
 
             print(f"Server A: {allowed_a} allowed, {rejected_a} rejected")
             print(f"Server B: {allowed_b} allowed, {rejected_b} rejected")
@@ -44,6 +44,6 @@ def test_two_instances_share_rate_limit():
             assert rejected_a + rejected_b == 2
 
         finally:
-            await redis_client.delete(f"rate_limit:{client_id}")
+            await redis_client.delete(f"rate_limit:test:{client_id}")
 
     asyncio.run(run_test())

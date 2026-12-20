@@ -14,7 +14,8 @@ class RateLimitService:
     async def check_request(
         self,
         context: RateLimitContext,
-    ) -> tuple[bool, int]:
+    ) -> tuple[bool, int, int, int | None]:
+
         policy = get_rate_limit_policy(
             user_plan=context.user_plan,
             endpoint=context.endpoint,
@@ -22,12 +23,13 @@ class RateLimitService:
 
         limiter = self.limiters[policy.name]
 
-        # Currently enforcing the limit using IP address.
-        allowed, retry_after = await limiter.is_allowed(
-            context.ip_address
+        # Authenticated users get individual limits.
+        # Anonymous clients are identified by IP address.
+        client_id = (
+            f"user:{context.user_id}" if context.user_id else f"ip:{context.ip_address}"
         )
 
-        return allowed, retry_after
+        return await limiter.is_allowed(client_id)
 
 
 rate_limit_service = RateLimitService()
